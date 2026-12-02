@@ -1,0 +1,33 @@
+# Rust
+sw/target/
+**/*.rs.bk
+
+# Build outputs (assembled images, simulation binaries)
+build/
+out/
+
+# Icarus Verilog
+*.vvp
+a.out
+
+# Waveforms
+*.vcd
+*.fst
+*.gtkw.bak
+
+# Verilator
+obj_dir/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db

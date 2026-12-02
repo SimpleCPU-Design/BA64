@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["isa", "asm", "disasm", "iss", "fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+ba64-isa = { path = "isa" }
