@@ -1,6 +1,6 @@
 # Basalt ISA (BA64) — Specification v1.1
 
-Nov 28, 2026 · @Baran Karabacak
+Nov 28, 2026 · assembly syntax clarifications Dec 5, 2026 · @Baran Karabacak
 
 A 64-bit load-store architecture with a fixed 32-bit instruction width and no flags (compare-and-branch). This document is the complete definition of the architecture; implementations conform to it.
 
@@ -312,7 +312,10 @@ All of them are special cases of existing encodings; none has any counterpart in
 | bleu xn, xm, L | bgeu xm, xn, L |
 | bl label | bl lr, label |
 | br xn | blr xzr, xn, #0 |
+| blr xn | blr lr, xn, #0 |
 | ret | blr xzr, lr, #0 |
+
+**(v1.1)** This list is complete: the assembler accepts no other pseudo-instruction or alternative operand form. For example, `add x1, x2, #5` is an assembler error, whose message points to `addi`.
 
 ---
 
@@ -320,28 +323,42 @@ All of them are special cases of existing encodings; none has any counterpart in
 
 This section defines the language the assembler accepts. The meaning of the instructions is in the instruction set section; this section covers syntax only.
 
-The structure of a line: `[label:] [mnemonic [operands]] [// comment]`
+The structure of a line: `[label:]... [statement] [; statement]... [// comment]`, where a statement is an instruction or a directive.
+
+**(v1.1)** A line may carry several labels (`a: b: nop`), a label alone, or nothing at all. Leading whitespace is allowed before a label. `;` separates statements on one line: `a: nop; b: nop` holds two statements, each with its own label. A `;` inside a string or character literal is not a separator; empty statements (`nop;;`, a trailing `;`) are ignored.
 
 The canonical spelling is lowercase: `add x1, x2, x3`. The instruction tables in this document show mnemonics in uppercase; this is only a reference-table convention, and the assembler accepts both spellings.
 
 | Element | Rule |
 |---|---|
-| Comment | `//` to end of line; `/* */` block comment. `#` is not a comment character because it conflicts with the immediate prefix |
-| Label | `name:` at the start of a line. Name `[A-Za-z_.][A-Za-z0-9_.$]*` |
-| Local label | `1:`, `2:` …; `1b` refers backward, `1f` forward |
-| Case sensitivity | Mnemonics and register names are case-insensitive; labels are case-sensitive |
-| Register | Number name (x0 – x30, xzr), ABI name (a0, t3, s5, sp, fp, lr, xr, zero) or a name defined with .req |
-| Immediate | `#` prefix required: `#42`, `#-5`, `#0x2A`, `#0b1010`, `#'A'` |
+| Comment | `//` to end of line; `/* */` block comment. `#` is not a comment character because it conflicts with the immediate prefix. **(v1.1)** A block comment may span lines and does not nest |
+| Label | `name:` at the start of a line or statement. Name `[A-Za-z_.][A-Za-z0-9_.$]*`. **(v1.1)** A label or `.equ` name may not be a register name (number or ABI name); labels and `.equ` names share one namespace, and defining a name twice is an error |
+| Local label | `1:`, `2:` …; `1b` refers backward, `1f` forward. **(v1.1)** Any decimal number; the same number may be defined any number of times, and `Nb` / `Nf` refer to the nearest definition before / after |
+| Case sensitivity | Mnemonics and register names are case-insensitive; labels are case-sensitive. **(v1.1)** Directive names and system register names are case-insensitive too |
+| Register | Number name (x0 – x30, xzr), ABI name (a0, t3, s5, sp, fp, lr, xr, zero) or a name defined with .req. **(v1.1)** `x31` and names with leading zeros (`x05`) are not register names |
+| Immediate | `#` prefix required: `#42`, `#-5`, `#0x2A`, `#0b1010`, `#'A'`. **(v1.1)** The `#` prefix is used only in instruction operands; directive arguments are written without it (`.space 16`). `_` may separate digits (`#0x8000_0000`). A literal must fit in 64 bits (signed or unsigned) |
 | Memory operand | `[xn, #imm]`; `[xn]` is the same as `[xn, #0]` |
-| Branch target | A label, or `.+N` / `.-N` |
-| Expression | `+ - * / << >> & \| ^ ( )`, resolved at assembly time; label − label within the same section is valid |
+| Branch target | A label, or `.+N` / `.-N`. **(v1.1)** Any expression that evaluates to an address, e.g. `label+8`; no `#` prefix |
+| Expression | `+ - * / << >> & \| ^ ( )`, resolved at assembly time; label − label within the same section is valid. **(v1.1)** Also unary `-`; there is no `~`. Arithmetic is 64-bit and wraps on overflow; `/` truncates toward zero; `>>` is an arithmetic shift; division by zero is an error |
+| String and character escapes **(v1.1)** | `\n \t \r \0 \\ \' \"` and `\xHH`; any other escape is an error |
+| Constant expressions **(v1.1)** | The arguments of `.space`, `.align`, `.org` and the immediate of `li` determine sizes, so they may use only numbers and `.equ` names whose value contains no label. To load the address of a label, use `la` |
 | MOVZ / MOVK shift **(v1.1)** | The only accepted form is `lsl #N`, N ∈ {0, 16, 32, 48}. If `lsl` is omitted, `lsl #0` is assumed. A bare hw number and any other N value are assembler errors |
+
+### Operand forms (v1.1)
+
+- I-format immediates are signed 16-bit values after sign extension, −32768 … 32767. `andi x1, x1, #0xFFFF` is an error, since 0xFFFF is 65535; write `#-1` for the same bit pattern.
+- The immediate of LSLI, LSRI, ASRI and RORI must be 0 … 63.
+- MOVZ / MOVK take `#imm16` with 0 ≤ imm16 ≤ 0xFFFF.
+- CLZ, RBIT and REV take two operands, `clz xd, xn`; the assembler writes xzr into Rm.
+- SVC, ERET, WFI, HLT and BRK take no operands; all register fields are encoded as zero.
+- MRS and MSR name the system register: `mrs xd, status`, `msr evec, xn`. The names are `epc`, `ecause`, `evec`, `estatus`, `status`, `eval`, `scratch`, `icount`. There is no numeric form for the reserved numbers 8 – 31.
+- BL is written `bl rd, label` or, as a pseudo-instruction, `bl label`. BLR is written `blr rd, rn, #imm` or, as a pseudo-instruction, `blr xn`.
 
 ### Register names
 
 A register can be written in three ways: the number name (x9), the ABI name (t0) and a user-defined name. All three are translated to the same 5-bit field — naming never reaches the encoding, so it cannot cause divergence between two implementations.
 
-Number names are canonical. ABI names are accepted in assembler input, but the disassembler prints x names by default; ABI names are enabled with the `--abi-names` flag. The reason is practical: during bring-up, disassembly output is read side by side with a hex dump, and the spelling x9 corresponds directly to the value 9 in the Rn field. For the same reason, **(v1.1)** the disassembler always prints `lsl #N` for MOVZ / MOVK, including N = 0.
+Number names are canonical. ABI names are accepted in assembler input, but the disassembler prints x names by default; ABI names are enabled with the `--abi-names` flag. The reason is practical: during bring-up, disassembly output is read side by side with a hex dump, and the spelling x9 corresponds directly to the value 9 in the Rn field. For the same reason, **(v1.1)** the disassembler always prints `lsl #N` for MOVZ / MOVK, including N = 0. **(v1.1)** x31 is printed as `xzr` in both modes.
 
 You define your own names with .req and remove them from scope with .unreq; names not removed are dropped at end of file.
 
@@ -353,7 +370,7 @@ ldrb x1, [buffer, #0]
 .unreq counter
 ```
 
-The assembler must reject a .req name that conflicts with a mnemonic, directive, number name or ABI name. Otherwise the error message produced by a line like `.req add, x5` would explain nothing.
+The assembler must reject a .req name that conflicts with a mnemonic, directive, number name or ABI name. Otherwise the error message produced by a line like `.req add, x5` would explain nothing. **(v1.1)** Pseudo-instruction mnemonics, system register names and a .req name that is still in scope also conflict. "End of file" means the physical file in which the .req appears: a name defined before an `.include` is visible inside the included file, and a name defined inside an included file is dropped at the end of that file.
 
 ### Directives
 
@@ -370,6 +387,18 @@ The assembler must reject a .req name that conflicts with a mnemonic, directive,
 | .unreq name | Remove a user name from scope |
 | .globl name | Export a symbol |
 | .include "file" | Include a file |
+
+**(v1.1) Directive rules.**
+
+- Sections may be switched any number of times; the pieces of a section are concatenated in source order.
+- `.bss` may contain only `.space` (fill 0) and `.align`.
+- `.text` may contain data, but every instruction must start at a multiple of 4; otherwise the assembler reports an error and suggests `.align 2`.
+- `.align n` aligns the absolute address. The gap is filled with `nop` in `.text` and with zeros in the other sections, so execution that falls into the gap continues.
+- `.byte`, `.half`, `.word` and `.dword` accept values that fit the width as either a signed or an unsigned number (`.byte -1` and `.byte 255` are valid, `.byte 256` is not). Values may contain labels, e.g. `.dword handler` for a jump table. The assembler does not align data automatically.
+- `.ascii` and `.asciz` accept several comma-separated strings.
+- `.equ` may contain labels; such a name is then an address, not a constant (see Constant expressions).
+- `.globl` has no effect without a linker; the assembler only checks that the symbol is defined.
+- `.include` resolves its path relative to the directory of the file that contains it. A file that includes itself, directly or indirectly, is an error.
 
 ### Entry point
 
@@ -755,6 +784,8 @@ Six things were deliberately left out. The rationale for each is written down, b
 
 v1.0 (Nov 21, 2026) is frozen. v1.1 (Nov 28, 2026) is a clarification release and is frozen with this document. The purpose of freezing is that implementations written against the spec do not chase a moving target.
 
+L12 – L16 (Dec 5, 2026) were added to v1.1 while the assembler was being written. They define only the assembly language: no encoding, no instruction and no architectural behavior changes, so the ISS and the RTL are not affected.
+
 Each item in the change log carries one of two labels:
 
 - **Clarification** — pins down a point v1.0 left undefined; does not change the behavior of any program that is correct under v1.0. The encoding does not change.
@@ -781,6 +812,11 @@ Each item in the change log carries one of two labels:
 | L9 | Clarification | Pseudo-instruction expansions | "Shortest sequence" is measured only among addi / adr / movz / movk. In li, no movk is emitted for a zero quarter. The long la is at most two instructions. |
 | L10 | Clarification | Exception entry and return | Interrupts are checked at the boundary after every retire; they can be taken immediately after the MSR that enables IE and after ERET (after ERET, EPC = return target). |
 | L11 | Clarification | UART; Timer; Reset state | Only bits 7–0 are used on a write to UART DATA. The timer comparison COUNT >= COMPARE is unsigned. The COUNT increment rate is left to the implementation. ESTATUS was added to the reset state table as "architecturally undefined". |
+| L12 | Clarification | Assembly syntax → line structure | `;` separates statements on one line. A line may carry several labels; labels may be indented. Block comments may span lines and do not nest. |
+| L13 | Clarification | Assembly syntax → literals | `_` digit separators; literals fit in 64 bits; string and character escapes `\n \t \r \0 \\ \' \"` and `\xHH`. Directive and system register names are case-insensitive. |
+| L14 | Clarification | Assembly syntax → names | `x31` and leading-zero names are not register names. Label and `.equ` names may not be register names and share one namespace. `.req` also conflicts with pseudo-instruction mnemonics, system register names and live `.req` names; its scope is the physical file. The disassembler prints x31 as `xzr` in both modes. |
+| L15 | Clarification | Assembly syntax → operands and expressions | `#` only in instruction operands. Branch targets are expressions. 64-bit wrapping arithmetic, `/` truncates, `>>` arithmetic, unary `-`, division by zero is an error. Constant-only arguments for `.space`, `.align`, `.org`, `li`. I-format immediates −32768 … 32767; shift immediates 0 … 63. Operand forms for CLZ / RBIT / REV, operand-less system instructions, MRS / MSR and the `blr xn` form. The pseudo-instruction list is complete. |
+| L16 | Clarification | Assembly syntax → directives | Section switching, `.bss` contents, instruction alignment in `.text`, `.align` on absolute addresses with `nop` fill in `.text`, data value ranges and labels in data, multiple strings in `.ascii` / `.asciz`, `.equ` with labels, `.globl` check, `.include` path resolution and cycles. |
 
 ### Candidates
 
