@@ -1,6 +1,6 @@
 //! Writing the program image to disk.
-//! 
-//! 'write_files' produces '<base>.bin' and '<base>.hex' together: both are 
+//!
+//! 'write_files' produces '<base>.bin' and '<base>.hex' together: both are
 //! first written to temporary files and only renamed into place once both
 //! writes have succeeded, so a failed run never leaves a mismatched pair.
 
@@ -49,10 +49,13 @@ fn tmp_path(path: &Path) -> PathBuf {
 }
 
 fn err(path: &Path) -> impl FnOnce(io::Error) -> WriteError + '_ {
-    move |source| WriteError { path: path.to_path_buf(), source }
+    move |source| WriteError {
+        path: path.to_path_buf(),
+        source,
+    }
 }
 
-/// Writes '<base>.bin' (the image bytes) and '<base>.hex' ('to_hex' of 
+/// Writes '<base>.bin' (the image bytes) and '<base>.hex' ('to_hex' of
 /// them). Creates the parent directory if needed. On error, the existing
 /// output files are left as they were and no temp file remains.
 pub fn write_files(base: &Path, image: &[u8]) -> Result<(), WriteError> {
@@ -73,21 +76,21 @@ pub fn write_files(base: &Path, image: &[u8]) -> Result<(), WriteError> {
         let _ = fs::remove_file(&hex_tmp);
         return Err(e);
     }
-    
+
     fs::rename(&bin_tmp, &bin).map_err(err(&bin))?;
     fs::rename(&hex_tmp, &hex).map_err(err(&hex))?;
     Ok(())
 }
 
-/// Deletes '<base>.bin' and '<base>.hex' if they exist. Called when 
+/// Deletes '<base>.bin' and '<base>.hex' if they exist. Called when
 /// assembly fails, so a stale image from an earlier run cannot be
 /// picked up by the diff runner.
 pub fn remove_files(base: &Path) -> Result<(), WriteError> {
     for ext in ["bin", "hex"] {
         let path = output_path(base, ext);
         match fs::remove_file(&path) {
-            Ok(()) => {},
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(WriteError { path, source: e }),
         }
     }
@@ -112,8 +115,14 @@ mod tests {
 
     #[test]
     fn output_path_appends_extension() {
-        assert_eq!(output_path(Path::new("build/prog"), "bin"), PathBuf::from("build/prog.bin"));
-        assert_eq!(output_path(Path::new("build/prog.v1"), "hex"), PathBuf::from("build/prog.v1.hex"));
+        assert_eq!(
+            output_path(Path::new("build/prog"), "bin"),
+            PathBuf::from("build/prog.bin")
+        );
+        assert_eq!(
+            output_path(Path::new("build/prog.v1"), "hex"),
+            PathBuf::from("build/prog.v1.hex")
+        );
     }
 
     #[test]
@@ -123,7 +132,10 @@ mod tests {
         write_files(&base, &image()).unwrap();
 
         assert_eq!(fs::read(dir.join("prog.bin")).unwrap(), image());
-        assert_eq!(fs::read_to_string(dir.join("prog.hex")).unwrap(), to_hex(&image()));
+        assert_eq!(
+            fs::read_to_string(dir.join("prog.hex")).unwrap(),
+            to_hex(&image())
+        );
 
         let mut names: Vec<_> = fs::read_dir(&dir)
             .unwrap()
