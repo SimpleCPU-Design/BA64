@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use crate::section::{RAM_BASE, RAM_END, SECTION_ALIGN, Section, SectionKind};
 
 /// Errors from building an image.
-/// 
+///
 /// Only 'TooLarge' can be caused by the user's program. The others mean
 /// the layout stage handed the writer a bad section list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,11 +25,18 @@ pub enum ImageError {
 
     /// Sections are not in the required order or a kind appear twice
     /// .text < .rodata < .data < .bss
-    OutOfOrder { prev: SectionKind, next: SectionKind },
+    OutOfOrder {
+        prev: SectionKind,
+        next: SectionKind,
+    },
 
     /// A section does not start right after the previous one
     /// (previous end rounded up to SECTION_ALIGN)
-    BadPlacement { kind: SectionKind, base: u64, expected: u64 },
+    BadPlacement {
+        kind: SectionKind,
+        base: u64,
+        expected: u64,
+    },
 
     /// The image extends past the end of RAM.
     TooLarge { kind: SectionKind, end: u64 },
@@ -55,7 +62,11 @@ impl fmt::Display for ImageError {
                 prev.name(),
                 next.name(),
             ),
-            Self::BadPlacement { kind, base, expected } => write!(
+            Self::BadPlacement {
+                kind,
+                base,
+                expected,
+            } => write!(
                 f,
                 "internal error: section {} starts at {base:#x}, expected {expected:#x}",
                 kind.name(),
@@ -86,25 +97,41 @@ fn end_of(s: &Section) -> u64 {
 fn check_layout(sections: &[Section]) -> Result<(), ImageError> {
     let first = sections.first().ok_or(ImageError::Empty)?;
     if first.base() != RAM_BASE {
-        return Err(ImageError::BadStart { kind: first.kind(), base: first.base() });
+        return Err(ImageError::BadStart {
+            kind: first.kind(),
+            base: first.base(),
+        });
     }
 
     let mut prev: Option<&Section> = None;
     for s in sections {
         if s.base() % SECTION_ALIGN != 0 {
-            return Err(ImageError::Misaligned { kind: s.kind(), base: s.base() });
+            return Err(ImageError::Misaligned {
+                kind: s.kind(),
+                base: s.base(),
+            });
         }
         if let Some(p) = prev {
             if s.kind() <= p.kind() {
-                return Err(ImageError::OutOfOrder { prev: p.kind(), next: s.kind() });
+                return Err(ImageError::OutOfOrder {
+                    prev: p.kind(),
+                    next: s.kind(),
+                });
             }
             let expected = align_up(end_of(p), SECTION_ALIGN);
             if s.base() != expected {
-                return Err(ImageError::BadPlacement { kind: s.kind(), base: s.base(), expected });
+                return Err(ImageError::BadPlacement {
+                    kind: s.kind(),
+                    base: s.base(),
+                    expected,
+                });
             }
         }
         if end_of(s) > RAM_END {
-            return Err(ImageError::TooLarge { kind: s.kind(), end: end_of(s) });
+            return Err(ImageError::TooLarge {
+                kind: s.kind(),
+                end: end_of(s),
+            });
         }
         prev = Some(s);
     }
@@ -124,7 +151,7 @@ pub fn build(sections: &[Section]) -> Result<Vec<u8>, ImageError> {
     for s in sections {
         if let Some(bytes) = s.bytes() {
             let off = (s.base() - RAM_BASE) as usize;
-            buf[off..off + bytes.len()].copy_from_slice(bytes); 
+            buf[off..off + bytes.len()].copy_from_slice(bytes);
         }
     }
     Ok(buf)
@@ -133,10 +160,14 @@ pub fn build(sections: &[Section]) -> Result<Vec<u8>, ImageError> {
 /// Formats an image as $readmemh text: one 64-bit little-endian
 /// word per line, 16 lowercase hex digits, no prefix, every line
 /// endig in '\n'. Line n is the word at 'RAM_BASE + 8n'.
-/// 
+///
 /// 'image' must come from ['build'], so its length is a multiple of 8.
 pub fn to_hex(image: &[u8]) -> String {
-    assert!(image.len().is_multiple_of(8), "image length {} is not a multiple of 8", image.len());
+    assert!(
+        image.len().is_multiple_of(8),
+        "image length {} is not a multiple of 8",
+        image.len()
+    );
 
     let mut out = String::with_capacity(image.len() / 8 * 17);
     for chunk in image.chunks_exact(8) {
@@ -216,7 +247,10 @@ mod tests {
     #[test]
     fn misaligned_is_error() {
         let ro = Section::with_bytes(SectionKind::Rodata, RAM_BASE + 12, vec![0; 4]);
-        assert!(matches!(build(&[text(vec![0; 12]), ro]), Err(ImageError::Misaligned { .. })));
+        assert!(matches!(
+            build(&[text(vec![0; 12]), ro]),
+            Err(ImageError::Misaligned { .. })
+        ));
     }
 
     #[test]
@@ -225,14 +259,20 @@ mod tests {
         let ro = Section::with_bytes(SectionKind::Rodata, RAM_BASE + 16, vec![0; 8]);
         assert!(matches!(
             build(&[text(vec![0; 8]), data, ro]),
-            Err(ImageError::OutOfOrder { prev: SectionKind::Data, next: SectionKind::Rodata })
+            Err(ImageError::OutOfOrder {
+                prev: SectionKind::Data,
+                next: SectionKind::Rodata
+            })
         ));
     }
 
     #[test]
     fn duplicate_kind_is_error() {
         let t2 = Section::with_bytes(SectionKind::Text, RAM_BASE + 8, vec![0; 8]);
-        assert!(matches!(build(&[text(vec![0; 8]), t2]), Err(ImageError::OutOfOrder { .. })));
+        assert!(matches!(
+            build(&[text(vec![0; 8]), t2]),
+            Err(ImageError::OutOfOrder { .. })
+        ));
     }
 
     #[test]
@@ -251,7 +291,10 @@ mod tests {
     #[test]
     fn exactly_256_mib_fits() {
         let bss = Section::bss(RAM_BASE + 8, RAM_SIZE - 8);
-        assert_eq!(build(&[text(vec![0; 8]), bss]).unwrap().len() as u64, RAM_SIZE);
+        assert_eq!(
+            build(&[text(vec![0; 8]), bss]).unwrap().len() as u64,
+            RAM_SIZE
+        );
     }
 
     #[test]
@@ -259,14 +302,20 @@ mod tests {
         let bss = Section::bss(RAM_BASE + 8, RAM_SIZE);
         assert!(matches!(
             build(&[text(vec![0; 8]), bss]),
-            Err(ImageError::TooLarge { kind: SectionKind::Bss, .. })
+            Err(ImageError::TooLarge {
+                kind: SectionKind::Bss,
+                ..
+            })
         ));
     }
 
     #[test]
     fn huge_bss_does_not_overflow() {
         let bss = Section::bss(RAM_BASE + 8, u64::MAX);
-        assert!(matches!(build(&[text(vec![0; 8]), bss]), Err(ImageError::TooLarge { .. })));
+        assert!(matches!(
+            build(&[text(vec![0; 8]), bss]),
+            Err(ImageError::TooLarge { .. })
+        ));
     }
 
     /// Parses `to_hex` output back into bytes, for round-trip tests.
@@ -303,7 +352,10 @@ mod tests {
         assert!(hex.ends_with('\n'));
         for line in hex.lines() {
             assert_eq!(line.len(), 16);
-            assert!(line.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+            assert!(
+                line.bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            );
         }
         assert_eq!(hex.lines().count() * 8, buf.len());
     }

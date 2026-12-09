@@ -1,5 +1,5 @@
 //! Program image data model
-//! 
+//!
 //! The layout stage produces a list of sections with final addresses.
 //! The image writer turns that list into '.bin' and '.hex' files.
 
@@ -54,16 +54,27 @@ pub struct Section {
 
 impl Section {
     /// '.text', '.rodata' or '.data' with explicit bytes
-    /// 
+    ///
     /// Panics if called with '.bss'
     pub fn with_bytes(kind: SectionKind, base: u64, bytes: Vec<u8>) -> Self {
-        assert!(kind != SectionKind::Bss, ".bss has no explicit bytes; use Section::Bss");
-        Section { kind, base, contents: Contents::Bytes(bytes) }
-    } 
+        assert!(
+            kind != SectionKind::Bss,
+            ".bss has no explicit bytes; use Section::Bss"
+        );
+        Section {
+            kind,
+            base,
+            contents: Contents::Bytes(bytes),
+        }
+    }
 
     /// '.bss' of the given size, it is written to image as zeros.
     pub fn bss(base: u64, size: u64) -> Self {
-        Section { kind: SectionKind::Bss, base, contents: Contents::Zero(size) }
+        Section {
+            kind: SectionKind::Bss,
+            base,
+            contents: Contents::Zero(size),
+        }
     }
 
     pub fn kind(&self) -> SectionKind {
