@@ -5,6 +5,7 @@ pub mod ast;
 pub mod diag;
 pub mod image;
 pub mod lexer;
+pub mod loader;
 pub mod output;
 pub mod parser;
 pub mod section;
