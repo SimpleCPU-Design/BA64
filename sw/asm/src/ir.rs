@@ -9,6 +9,9 @@ use crate::ast::BinOp;
 use crate::diag::Span;
 use crate::section::SectionKind;
 
+use ba64_isa::insn::Insn;
+use ba64_isa::reg::Reg;
+
 /// Index into Program::symbols.
 pub type SymId = usize;
 
@@ -73,6 +76,30 @@ pub struct Stmt {
 pub enum StmtKind {
     /// The label (named or local) gets the address of this point.
     Label(SymId),
+    /// One machine instruction. The register fields are the raw Rd, Rn
+    /// and Rm fields; unused ones are x0 (encoded as zero). How `value`
+    /// is used depends on the format:
+    /// - R: none. For MRS / MSR, `rm` holds the system register number.
+    /// - I: the immediate; for loads, the offset; for BLR, the offset.
+    /// - S: the offset; `rm` is the register stored (Rt).
+    /// - B, J, A: the target address (layout turns it into an offset);
+    ///   for ADR, the address to compute.
+    /// - IW: the 16-bit immediate, with `shift` the `lsl #N` amount.
+    Insn {
+        insn: Insn,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        value: Option<Expr>,
+        shift: u32,
+    },
+    /// `li rd, #value`. Its length (1 – 4 instructions) depends on the
+    /// value, which may come from an `.equ` defined later, so it is
+    /// expanded during layout.
+    Li { rd: Reg, value: Expr },
+    /// `la rd, target`. One `adr` or a `movz` / `movk` pair, depending on
+    /// the distance to the target; decided during layout.
+    La { rd: Reg, target: Expr },
 }
 
 /// The whole resolved program.
