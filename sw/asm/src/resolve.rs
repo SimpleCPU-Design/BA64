@@ -9,10 +9,10 @@
 
 use std::collections::HashMap;
 
-use ba64_isa::insn::Insn;
+use ba64_isa::insn::{Format, Insn, OP_ALU};
 use ba64_isa::reg::{Reg, SysReg};
 
-use crate::ast::{self, DirArg, Item, ItemKind};
+use crate::ast::{self, DirArg, Item, ItemKind, Operand, OperandKind};
 use crate::diag::{Diagnostic, Span};
 use crate::ir::{Expr, ExprKind, Program, Stmt, StmtKind, SymId, SymKind, Symbol};
 use crate::section::SectionKind;
@@ -29,6 +29,45 @@ pub const DIRECTIVES: [&str; 18] = [
     ".text", ".data", ".rodata", ".bss", ".org", ".align", ".byte", ".half", ".word", ".dword",
     ".ascii", ".asciz", ".space", ".equ", ".req", ".unreq", ".globl", ".include",
 ];
+
+/// x0, used for register fields an instruction does not use; they are
+/// encoded as zero (spec: Reserved fields).
+const X0: Reg = match Reg::new(0) {
+    Some(r) => r,
+    None => unreachable!(),
+};
+
+/// The immediate-operand counterpart of a register instruction, for the
+/// "use 'addi'" hint.
+fn immediate_form(insn: Insn) -> Option<&'static str> {
+    Some(match insn {
+        Insn::Add => "addi",
+        Insn::And => "andi",
+        Insn::Orr => "orri",
+        Insn::Eor => "eori",
+        Insn::Slt => "slti",
+        Insn::Sltu => "sltiu",
+        Insn::Lsl => "lsli",
+        Insn::Lsr => "lsri",
+        Insn::Asr => "asri",
+        Insn::Ror => "rori",
+        _ => return None,
+    })
+}
+
+fn is_load(insn: Insn) -> bool {
+    insn.format() == Format::I && (0x10..=0x16).contains(&insn.opcode())
+}
+
+/// "an immediate", "'x2'" … for "expected X, found Y".
+fn describe_operand(op: &Operand) -> String {
+    match &op.kind {
+        OperandKind::Imm(_) => "an immediate".to_string(),
+        OperandKind::Mem { .. } => "a memory operand".to_string(),
+        OperandKind::Shift(_) => "a shift".to_string(),
+        OperandKind::Expr(e) => describe(e),
+    }
+}
 
 /// Resolves the loader's item list.
 pub fn resolve(items: &[Item]) -> (Program, Vec<Diagnostic>) {
@@ -138,7 +177,7 @@ impl Resolver {
             }
             ItemKind::Directive { name, args } => self.directive(name, args, item.span),
             // Instructions are resolved in the next step.
-            ItemKind::Insn { .. } => {}
+            ItemKind::Insn { mnemonic, operands } => self.insn(mnemonic, operands, item.span),
             ItemKind::EndOfFile { file } => self.reqs.retain(|_, req| req.file != *file),
         }
     }
@@ -293,24 +332,426 @@ impl Resolver {
         }
     }
 
+    // ---- Instructions ----------------------------------------------
+
+    fn emit(
+        &mut self,
+        insn: Insn,
+        (rd, rn, rm): (Reg, Reg, Reg),
+        value: Option<Expr>,
+        shift: u32,
+        span: Span,
+    ) {
+        let kind = StmtKind::Insn {
+            insn,
+            rd,
+            rn,
+            rm,
+            value,
+            shift,
+        };
+        self.push(kind, span);
+    }
+
+    /// A literal used in a pseudo-instruction expansion, e.g. the `#0`
+    /// of `mov` → `addi xd, xn, #0`.
+    fn int(value: u64, span: Span) -> Expr {
+        Expr {
+            kind: ExprKind::Int(value),
+            span,
+        }
+    }
+
+    /// Warns when an instruction written in the source discards its
+    /// result into xzr (sw/asm/README.md → Warnings).
+    fn warn_xzr(&mut self, mnemonic: &str, rd: Reg, span: Span) {
+        if rd == Reg::XZR {
+            self.diags.push(Diagnostic::warning(
+                span,
+                format!("result of '{mnemonic}' is discarded: destination is xzr"),
+            ));
+        }
+    }
+
+    /// Checks the operand count; `counts` lists the accepted ones.
+    fn count(
+        &mut self,
+        mnemonic: &str,
+        ops: &[Operand],
+        counts: &[usize],
+        span: Span,
+    ) -> Option<()> {
+        if counts.contains(&ops.len()) {
+            return Some(());
+        }
+        let message = match counts {
+            [0] => format!("'{mnemonic}' takes no operands"),
+            [n] => format!(
+                "'{mnemonic}' expects {n} operand{}, found {}",
+                if *n == 1 { "" } else { "s" },
+                ops.len()
+            ),
+            [a, b] => format!(
+                "'{mnemonic}' expects {a} or {b} operands, found {}",
+                ops.len()
+            ),
+            _ => unreachable!(),
+        };
+        self.error(span, message);
+        None
+    }
+
+    fn op_reg(&mut self, op: &Operand) -> Option<Reg> {
+        match &op.kind {
+            OperandKind::Expr(e) => self.reg(e),
+            _ => {
+                let found = describe_operand(op);
+                self.error(op.span, format!("expected register, found {found}"));
+                None
+            }
+        }
+    }
+
+    fn op_imm(&mut self, op: &Operand) -> Option<Expr> {
+        match &op.kind {
+            OperandKind::Imm(e) => self.expr(e),
+            _ => {
+                let found = describe_operand(op);
+                self.error(op.span, format!("expected immediate, found {found}"));
+                None
+            }
+        }
+    }
+
+    /// `[base]` or `[base, #offset]`; a missing offset is 0.
+    fn op_mem(&mut self, op: &Operand) -> Option<(Reg, Expr)> {
+        match &op.kind {
+            OperandKind::Mem { base, offset } => {
+                let reg = self.reg_name(&base.text, base.span);
+                let offset = match offset {
+                    Some(e) => self.expr(e),
+                    None => Some(Self::int(0, op.span)),
+                };
+                Some((reg?, offset?))
+            }
+            _ => {
+                let found = describe_operand(op);
+                self.error(op.span, format!("expected memory operand, found {found}"));
+                None
+            }
+        }
+    }
+
+    /// A branch target or ADR / `la` address: a bare expression.
+    fn op_target(&mut self, op: &Operand) -> Option<Expr> {
+        match &op.kind {
+            OperandKind::Expr(e) => self.expr(e),
+            OperandKind::Imm(_) => {
+                self.error(op.span, "branch target is written without '#'");
+                None
+            }
+            _ => {
+                let found = describe_operand(op);
+                self.error(op.span, format!("expected address, found {found}"));
+                None
+            }
+        }
+    }
+
+    fn op_sysreg(&mut self, op: &Operand) -> Option<SysReg> {
+        let sys = match &op.kind {
+            OperandKind::Expr(ast::Expr {
+                kind: ast::ExprKind::Name(name),
+                ..
+            }) => SysReg::parse(name),
+            _ => None,
+        };
+        if sys.is_none() {
+            let found = describe_operand(op);
+            self.error(op.span, format!("expected system register, found {found}"));
+        }
+        sys
+    }
+
+    /// `lsl #N` for MOVZ / MOVK: N must be a literal 0, 16, 32 or 48.
+    fn op_shift(&mut self, op: &Operand) -> Option<u32> {
+        let OperandKind::Shift(e) = &op.kind else {
+            let found = describe_operand(op);
+            self.error(op.span, format!("expected 'lsl #N', found {found}"));
+            return None;
+        };
+        match e.kind {
+            ast::ExprKind::Int(n @ (0 | 16 | 32 | 48)) => Some(n as u32),
+            ast::ExprKind::Int(n) => {
+                self.error(
+                    e.span,
+                    format!("shift must be lsl #0, #16, #32 or #48, not #{n}"),
+                );
+                None
+            }
+            _ => {
+                self.error(e.span, "shift amount must be a number");
+                None
+            }
+        }
+    }
+
+    fn insn(&mut self, mnemonic: &str, ops: &[Operand], span: Span) {
+        if self.section == SectionKind::Bss {
+            self.error(span, "instructions are not allowed in .bss");
+            return;
+        }
+        if let Some(insn) = Insn::parse(mnemonic) {
+            self.real(insn, ops, span);
+        } else if PSEUDOS.contains(&mnemonic) {
+            self.pseudo(mnemonic, ops, span);
+        } else {
+            self.error(span, format!("unknown instruction '{mnemonic}'"));
+        }
+    }
+
+    /// A real instruction (spec: Instruction set), including the pseudo
+    /// forms of `sub`, `bl` and `blr`. Returns `None` after an error.
+    fn real(&mut self, insn: Insn, ops: &[Operand], span: Span) -> Option<()> {
+        let m = insn.name();
+        let is_imm = |i: usize| matches!(ops.get(i).map(|o| &o.kind), Some(OperandKind::Imm(_)));
+        match insn {
+            // sub xd, xn, #k → addi xd, xn, #-k
+            Insn::Sub if ops.len() == 3 && is_imm(2) => {
+                let rd = self.op_reg(&ops[0])?;
+                let rn = self.op_reg(&ops[1])?;
+                let k = self.op_imm(&ops[2])?;
+                self.warn_xzr(m, rd, span);
+                let neg = Expr {
+                    span: k.span,
+                    kind: ExprKind::Neg(Box::new(k)),
+                };
+                self.emit(Insn::Addi, (rd, rn, X0), Some(neg), 0, span);
+            }
+            Insn::Clz | Insn::Rbit | Insn::Rev => {
+                self.count(m, ops, &[2], span)?;
+                let rd = self.op_reg(&ops[0])?;
+                let rn = self.op_reg(&ops[1])?;
+                self.warn_xzr(m, rd, span);
+                self.emit(insn, (rd, rn, Reg::XZR), None, 0, span);
+            }
+            _ if insn.opcode() == OP_ALU => {
+                self.count(m, ops, &[3], span)?;
+                if is_imm(2) {
+                    let message = match immediate_form(insn) {
+                        Some(alt) => format!("'{m}' takes no immediate operand; use '{alt}'"),
+                        None => format!("'{m}' takes no immediate operand"),
+                    };
+                    self.error(ops[2].span, message);
+                    return None;
+                }
+                let rd = self.op_reg(&ops[0])?;
+                let rn = self.op_reg(&ops[1])?;
+                let rm = self.op_reg(&ops[2])?;
+                self.warn_xzr(m, rd, span);
+                self.emit(insn, (rd, rn, rm), None, 0, span);
+            }
+            Insn::Svc | Insn::Eret | Insn::Wfi | Insn::Hlt | Insn::Brk => {
+                self.count(m, ops, &[0], span)?;
+                self.emit(insn, (X0, X0, X0), None, 0, span);
+            }
+            Insn::Mrs => {
+                self.count(m, ops, &[2], span)?;
+                let rd = self.op_reg(&ops[0])?;
+                let sys = self.op_sysreg(&ops[1])?;
+                self.warn_xzr(m, rd, span);
+                let field = Reg::new(sys.num()).unwrap();
+                self.emit(insn, (rd, X0, field), None, 0, span);
+            }
+            Insn::Msr => {
+                self.count(m, ops, &[2], span)?;
+                let sys = self.op_sysreg(&ops[0])?;
+                let rn = self.op_reg(&ops[1])?;
+                let field = Reg::new(sys.num()).unwrap();
+                self.emit(insn, (X0, rn, field), None, 0, span);
+            }
+            _ if is_load(insn) => {
+                self.count(m, ops, &[2], span)?;
+                let rd = self.op_reg(&ops[0])?;
+                let (base, offset) = self.op_mem(&ops[1])?;
+                self.emit(insn, (rd, base, X0), Some(offset), 0, span);
+            }
+            // blr xn → blr lr, xn, #0
+            Insn::Blr if ops.len() == 1 => {
+                let rn = self.op_reg(&ops[0])?;
+                self.emit(insn, (Reg::LR, rn, X0), Some(Self::int(0, span)), 0, span);
+            }
+            Insn::Blr => {
+                self.count(m, ops, &[1, 3], span)?;
+                let rd = self.op_reg(&ops[0])?;
+                let rn = self.op_reg(&ops[1])?;
+                let imm = self.op_imm(&ops[2])?;
+                self.emit(insn, (rd, rn, X0), Some(imm), 0, span);
+            }
+            _ if insn.format() == Format::I => {
+                self.count(m, ops, &[3], span)?;
+                let rd = self.op_reg(&ops[0])?;
+                let rn = self.op_reg(&ops[1])?;
+                let imm = self.op_imm(&ops[2])?;
+                // `addi xzr, xzr, #0` is the canonical nop.
+                let is_nop = insn == Insn::Addi && rn == Reg::XZR && imm.kind == ExprKind::Int(0);
+                if !is_nop {
+                    self.warn_xzr(m, rd, span);
+                }
+                self.emit(insn, (rd, rn, X0), Some(imm), 0, span);
+            }
+            _ if insn.format() == Format::S => {
+                self.count(m, ops, &[2], span)?;
+                let rt = self.op_reg(&ops[0])?;
+                let (base, offset) = self.op_mem(&ops[1])?;
+                self.emit(insn, (X0, base, rt), Some(offset), 0, span);
+            }
+            _ if insn.format() == Format::B => {
+                self.count(m, ops, &[3], span)?;
+                let rn = self.op_reg(&ops[0])?;
+                let rm = self.op_reg(&ops[1])?;
+                let target = self.op_target(&ops[2])?;
+                self.emit(insn, (X0, rn, rm), Some(target), 0, span);
+            }
+            Insn::B => {
+                self.count(m, ops, &[1], span)?;
+                let target = self.op_target(&ops[0])?;
+                self.emit(insn, (X0, X0, X0), Some(target), 0, span);
+            }
+            Insn::Bl => {
+                self.count(m, ops, &[1, 2], span)?;
+                // bl label → bl lr, label
+                let (rd, target) = if ops.len() == 1 {
+                    (Reg::LR, self.op_target(&ops[0])?)
+                } else {
+                    (self.op_reg(&ops[0])?, self.op_target(&ops[1])?)
+                };
+                self.emit(insn, (rd, X0, X0), Some(target), 0, span);
+            }
+            Insn::Adr => {
+                self.count(m, ops, &[2], span)?;
+                let rd = self.op_reg(&ops[0])?;
+                let target = self.op_target(&ops[1])?;
+                self.warn_xzr(m, rd, span);
+                self.emit(insn, (rd, X0, X0), Some(target), 0, span);
+            }
+            Insn::Movz | Insn::Movk => {
+                self.count(m, ops, &[2, 3], span)?;
+                let rd = self.op_reg(&ops[0])?;
+                let imm = self.op_imm(&ops[1])?;
+                let shift = match ops.get(2) {
+                    Some(op) => self.op_shift(op)?,
+                    None => 0,
+                };
+                self.warn_xzr(m, rd, span);
+                self.emit(insn, (rd, X0, X0), Some(imm), shift, span);
+            }
+            _ => unreachable!("every instruction has a form: {m}"),
+        }
+        Some(())
+    }
+
+    /// A pseudo-instruction (spec: Pseudo-instructions). All but `li` and
+    /// `la` expand here; those two depend on values known only in layout.
+    fn pseudo(&mut self, m: &str, ops: &[Operand], span: Span) -> Option<()> {
+        let zero = || Some(Self::int(0, span));
+        match m {
+            "nop" => {
+                self.count(m, ops, &[0], span)?;
+                self.emit(Insn::Addi, (Reg::XZR, Reg::XZR, X0), zero(), 0, span);
+            }
+            "ret" => {
+                self.count(m, ops, &[0], span)?;
+                self.emit(Insn::Blr, (Reg::XZR, Reg::LR, X0), zero(), 0, span);
+            }
+            "br" => {
+                self.count(m, ops, &[1], span)?;
+                let rn = self.op_reg(&ops[0])?;
+                self.emit(Insn::Blr, (Reg::XZR, rn, X0), zero(), 0, span);
+            }
+            "mov" | "mvn" | "neg" | "seqz" | "snez" => {
+                self.count(m, ops, &[2], span)?;
+                let rd = self.op_reg(&ops[0])?;
+                let rn = self.op_reg(&ops[1])?;
+                self.warn_xzr(m, rd, span);
+                let z = Reg::XZR;
+                match m {
+                    "mov" => self.emit(Insn::Addi, (rd, rn, X0), zero(), 0, span),
+                    "mvn" => self.emit(Insn::Orn, (rd, z, rn), None, 0, span),
+                    "neg" => self.emit(Insn::Sub, (rd, z, rn), None, 0, span),
+                    "seqz" => {
+                        let one = Some(Self::int(1, span));
+                        self.emit(Insn::Sltiu, (rd, rn, X0), one, 0, span);
+                    }
+                    _ => self.emit(Insn::Sltu, (rd, z, rn), None, 0, span),
+                }
+            }
+            "beqz" | "bnez" => {
+                self.count(m, ops, &[2], span)?;
+                let rn = self.op_reg(&ops[0])?;
+                let target = self.op_target(&ops[1])?;
+                let insn = if m == "beqz" { Insn::Beq } else { Insn::Bne };
+                self.emit(insn, (X0, rn, Reg::XZR), Some(target), 0, span);
+            }
+            "bgt" | "ble" | "bgtu" | "bleu" => {
+                self.count(m, ops, &[3], span)?;
+                let rn = self.op_reg(&ops[0])?;
+                let rm = self.op_reg(&ops[1])?;
+                let target = self.op_target(&ops[2])?;
+                let insn = match m {
+                    "bgt" => Insn::Blt,
+                    "ble" => Insn::Bge,
+                    "bgtu" => Insn::Bltu,
+                    _ => Insn::Bgeu,
+                };
+                // Operands swapped: bgt xn, xm, L → blt xm, xn, L
+                self.emit(insn, (X0, rm, rn), Some(target), 0, span);
+            }
+            "li" => {
+                self.count(m, ops, &[2], span)?;
+                let rd = self.op_reg(&ops[0])?;
+                let value = self.op_imm(&ops[1])?;
+                self.warn_xzr(m, rd, span);
+                self.push(StmtKind::Li { rd, value }, span);
+            }
+            "la" => {
+                self.count(m, ops, &[2], span)?;
+                let rd = self.op_reg(&ops[0])?;
+                let target = self.op_target(&ops[1])?;
+                self.warn_xzr(m, rd, span);
+                self.push(StmtKind::La { rd, target }, span);
+            }
+            _ => unreachable!("unhandled pseudo-instruction {m}"),
+        }
+        Some(())
+    }
+
+    // ---- Expressions -----------------------------------------------
+
     /// Resolves a register operand: a number name, ABI name or live
     /// `.req` name, case-insensitively.
-    pub(crate) fn reg(&mut self, e: &ast::Expr) -> Option<Reg> {
+    fn reg(&mut self, e: &ast::Expr) -> Option<Reg> {
         if let ast::ExprKind::Name(name) = &e.kind {
-            if let Some(reg) = Reg::parse(name) {
-                return Some(reg);
-            }
-            if let Some(req) = self.reqs.get(&name.to_ascii_lowercase()) {
-                return Some(req.reg);
-            }
+            return self.reg_name(name, e.span);
         }
         self.error(e.span, format!("expected register, found {}", describe(e)));
         None
     }
 
+    fn reg_name(&mut self, name: &str, span: Span) -> Option<Reg> {
+        if let Some(reg) = Reg::parse(name) {
+            return Some(reg);
+        }
+        if let Some(req) = self.reqs.get(&name.to_ascii_lowercase()) {
+            return Some(req.reg);
+        }
+        self.error(span, format!("expected register, found '{name}'"));
+        None
+    }
+
     /// Lowers a syntax-tree expression: checks literals fit in 64 bits,
     /// turns names into symbol references and binds local references.
-    pub(crate) fn expr(&mut self, e: &ast::Expr) -> Option<Expr> {
+    fn expr(&mut self, e: &ast::Expr) -> Option<Expr> {
         let kind = match &e.kind {
             ast::ExprKind::Int(v) => match u64::try_from(*v) {
                 Ok(v) => ExprKind::Int(v),
@@ -447,8 +888,9 @@ mod tests {
     fn labels(p: &Program, kind: SectionKind) -> Vec<String> {
         p.section(kind)
             .iter()
-            .map(|s| match s.kind {
-                StmtKind::Label(id) => p.symbols[id].name.clone(),
+            .filter_map(|s| match s.kind {
+                StmtKind::Label(id) => Some(p.symbols[id].name.clone()),
+                _ => None,
             })
             .collect()
     }
@@ -681,5 +1123,301 @@ mod tests {
         let (items, _) = crate::parser::parse(tokens);
         let (_, diags) = resolve(&items);
         assert_eq!((diags[0].span.line, diags[0].span.col), (2, 13));
+    }
+
+    /// Statements of `.text` written back as assembly, e.g.
+    /// `ldr x9, [x28, #16]`; values in prefix form, labels as `name:`.
+    fn text(src: &str) -> Vec<String> {
+        let p = ok(src);
+        p.section(SectionKind::Text)
+            .iter()
+            .map(|s| stmt(&p, s))
+            .collect()
+    }
+
+    fn stmt(p: &Program, s: &Stmt) -> String {
+        let v = |e: &Option<Expr>| render(p, e.as_ref().unwrap());
+        match &s.kind {
+            StmtKind::Label(id) => format!("{}:", p.symbols[*id].name),
+            StmtKind::Li { rd, value } => format!("li {}, #{}", rd.name(), render(p, value)),
+            StmtKind::La { rd, target } => format!("la {}, {}", rd.name(), render(p, target)),
+            StmtKind::Insn {
+                insn,
+                rd,
+                rn,
+                rm,
+                value,
+                shift,
+            } => {
+                let (m, d, n, r) = (insn.name(), rd.name(), rn.name(), rm.name());
+                match insn.format() {
+                    Format::R => match insn {
+                        Insn::Mrs => {
+                            let sys = SysReg::from_num(rm.num()).unwrap();
+                            format!("mrs {d}, {}", sys.name())
+                        }
+                        Insn::Msr => {
+                            let sys = SysReg::from_num(rm.num()).unwrap();
+                            format!("msr {}, {n}", sys.name())
+                        }
+                        _ if insn.opcode() == OP_ALU => format!("{m} {d}, {n}, {r}"),
+                        _ => m.to_string(),
+                    },
+                    Format::I if is_load(*insn) => format!("{m} {d}, [{n}, #{}]", v(value)),
+                    Format::I => format!("{m} {d}, {n}, #{}", v(value)),
+                    Format::S => format!("{m} {r}, [{n}, #{}]", v(value)),
+                    Format::B => format!("{m} {n}, {r}, {}", v(value)),
+                    Format::J => format!("{m} {}", v(value)),
+                    Format::A => format!("{m} {d}, {}", v(value)),
+                    Format::IW => format!("{m} {d}, #{}, lsl #{shift}", v(value)),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spec_encoding_examples() {
+        let src = "add x1, x2, x3\nsdiv x4, x5, x6\naddi x1, x2, #-5\n\
+                   ldr x9, [x28, #16]\nstr x9, [x28, #-8]\nbeq x1, xzr, .+64\n\
+                   b .-16\nbl lr, .+256\nadr x5, .+2048\nmovk x3, #0xBEEF, lsl #32\nsvc";
+        assert_eq!(
+            text(src),
+            [
+                "add x1, x2, x3",
+                "sdiv x4, x5, x6",
+                "addi x1, x2, #(neg 5)",
+                "ldr x9, [x28, #16]",
+                "str x9, [x28, #(neg 8)]",
+                "beq x1, xzr, (Add . 64)",
+                "b (Sub . 16)",
+                "bl x30, (Add . 256)",
+                "adr x5, (Add . 2048)",
+                "movk x3, #48879, lsl #32",
+                "svc",
+            ]
+        );
+    }
+
+    #[test]
+    fn register_names() {
+        assert_eq!(
+            text(".req cnt, x9\nadd cnt, sp, ZERO\nsub T0, A1, xr"),
+            ["add x9, x28, xzr", "sub x9, x1, x8"]
+        );
+        assert_eq!(
+            errors("add x1, x2, foo"),
+            ["expected register, found 'foo'"]
+        );
+        assert_eq!(
+            errors("add x1, x2, x31"),
+            ["expected register, found 'x31'"]
+        );
+    }
+
+    #[test]
+    fn single_operand_alu() {
+        assert_eq!(text("clz x1, x2"), ["clz x1, x2, xzr"]);
+        assert_eq!(
+            errors("rev x1, x2, x3"),
+            ["'rev' expects 2 operands, found 3"]
+        );
+    }
+
+    #[test]
+    fn system_instructions() {
+        assert_eq!(
+            text("mrs x1, status\nmsr EVEC, x2\neret\nwfi\nhlt\nbrk"),
+            [
+                "mrs x1, status",
+                "msr evec, x2",
+                "eret",
+                "wfi",
+                "hlt",
+                "brk"
+            ]
+        );
+        assert_eq!(
+            errors("mrs x1, pc"),
+            ["expected system register, found 'pc'"]
+        );
+        assert_eq!(errors("hlt x1"), ["'hlt' takes no operands"]);
+    }
+
+    #[test]
+    fn memory_operands() {
+        assert_eq!(text("ldr x1, [x2]"), ["ldr x1, [x2, #0]"]);
+        assert_eq!(text("strb x3, [sp, #1]"), ["strb x3, [x28, #1]"]);
+        assert_eq!(
+            errors("ldr x1, x2"),
+            ["expected memory operand, found 'x2'"]
+        );
+        assert_eq!(errors("ldr x1, [foo]"), ["expected register, found 'foo'"]);
+    }
+
+    #[test]
+    fn movz_movk_shift() {
+        assert_eq!(text("movz x1, #5"), ["movz x1, #5, lsl #0"]);
+        assert_eq!(text("movz x1, #5, LSL #48"), ["movz x1, #5, lsl #48"]);
+        assert_eq!(
+            errors("movz x1, #5, lsl #8"),
+            ["shift must be lsl #0, #16, #32 or #48, not #8"]
+        );
+        assert_eq!(
+            errors(".equ S, 16\nmovz x1, #5, lsl #S"),
+            ["shift amount must be a number"]
+        );
+        assert_eq!(
+            errors("movz x1"),
+            ["'movz' expects 2 or 3 operands, found 1"]
+        );
+    }
+
+    #[test]
+    fn pseudo_instruction_expansions() {
+        let src = "nop\nmov x1, x2\nmvn x1, x2\nneg x1, x2\nsub x1, x2, #5\n\
+                   seqz x1, x2\nsnez x1, x2\nbeqz x1, f\nbnez x1, f\n\
+                   bgt x1, x2, f\nble x1, x2, f\nbgtu x1, x2, f\nbleu x1, x2, f\n\
+                   bl f\nbr x5\nblr x5\nret\nli x1, #5\nla x2, f\nf:";
+        assert_eq!(
+            text(src),
+            [
+                "addi xzr, xzr, #0",
+                "addi x1, x2, #0",
+                "orn x1, xzr, x2",
+                "sub x1, xzr, x2",
+                "addi x1, x2, #(neg 5)",
+                "sltiu x1, x2, #1",
+                "sltu x1, xzr, x2",
+                "beq x1, xzr, f",
+                "bne x1, xzr, f",
+                "blt x2, x1, f",
+                "bge x2, x1, f",
+                "bltu x2, x1, f",
+                "bgeu x2, x1, f",
+                "bl x30, f",
+                "blr xzr, x5, #0",
+                "blr x30, x5, #0",
+                "blr xzr, x30, #0",
+                "li x1, #5",
+                "la x2, f",
+                "f:",
+            ]
+        );
+    }
+
+    #[test]
+    fn real_forms_of_sub_bl_blr() {
+        assert_eq!(
+            text("sub x1, x2, x3\nbl xzr, f\nblr x1, x2, #8\nf:"),
+            ["sub x1, x2, x3", "bl xzr, f", "blr x1, x2, #8", "f:"]
+        );
+        assert_eq!(errors("bl"), ["'bl' expects 1 or 2 operands, found 0"]);
+        assert_eq!(
+            errors("blr x1, x2"),
+            ["'blr' expects 1 or 3 operands, found 2"]
+        );
+    }
+
+    #[test]
+    fn immediate_hints() {
+        assert_eq!(
+            errors("add x1, x2, #5"),
+            ["'add' takes no immediate operand; use 'addi'"]
+        );
+        assert_eq!(
+            errors("lsl x1, x2, #3"),
+            ["'lsl' takes no immediate operand; use 'lsli'"]
+        );
+        assert_eq!(
+            errors("bic x1, x2, #5"),
+            ["'bic' takes no immediate operand"]
+        );
+    }
+
+    #[test]
+    fn operand_kind_errors() {
+        assert_eq!(
+            errors("addi x1, x2, x3"),
+            ["expected immediate, found 'x3'"]
+        );
+        assert_eq!(
+            errors("add x1, x2, [x3]"),
+            ["expected register, found a memory operand"]
+        );
+        assert_eq!(errors("b #16"), ["branch target is written without '#'"]);
+        assert_eq!(errors("b x1"), ["'x1' is a register, not a symbol"]);
+        assert_eq!(errors("add x1, x2"), ["'add' expects 3 operands, found 2"]);
+        assert_eq!(errors("b"), ["'b' expects 1 operand, found 0"]);
+    }
+
+    #[test]
+    fn unknown_instruction() {
+        assert_eq!(errors("ad x1"), ["unknown instruction 'ad'"]);
+        assert_eq!(errors("ldp x1, x2"), ["unknown instruction 'ldp'"]);
+    }
+
+    #[test]
+    fn no_instructions_in_bss() {
+        assert_eq!(
+            errors(".bss\nnop"),
+            ["instructions are not allowed in .bss"]
+        );
+        ok(".data\nnop");
+    }
+
+    #[test]
+    fn xzr_warnings() {
+        let warn = |m: &str| format!("result of '{m}' is discarded: destination is xzr");
+        assert_eq!(errors("add xzr, x1, x2"), [warn("add")]);
+        assert_eq!(errors("mov xzr, x1"), [warn("mov")]);
+        assert_eq!(errors("li zero, #3"), [warn("li")]);
+        assert_eq!(errors("sub xzr, x1, #1"), [warn("sub")]);
+        // No warning: nop, its canonical form, loads, bl / blr, br, ret.
+        ok("nop\naddi xzr, xzr, #0\nldr xzr, [x1]\nbl xzr, f\nblr xzr, x1, #0\nbr x1\nret\nf:");
+    }
+
+    #[test]
+    fn spec_example_program() {
+        let src = r#"
+.text
+.globl _start
+_start:
+    li   x20, #0x10000000     // UART base address
+    la   x21, message
+1:  ldrb x1, [x21, #0]        // next byte
+    beqz x1, 2f               // done on null terminator
+3:  ldr  x2, [x20, #8]        // STATUS
+    andi x2, x2, #1           // tx ready?
+    beqz x2, 3b
+    str  x1, [x20, #0]        // DATA
+    addi x21, x21, #1
+    b    1b
+2:  li   x0, #0               // exit code: success
+    hlt
+
+.data
+message: .asciz "hello\n"
+"#;
+        assert_eq!(
+            text(src),
+            [
+                "_start:",
+                "li x20, #268435456",
+                "la x21, message",
+                "1#0:",
+                "ldrb x1, [x21, #0]",
+                "beq x1, xzr, 2#0",
+                "3#0:",
+                "ldr x2, [x20, #8]",
+                "andi x2, x2, #1",
+                "beq x2, xzr, 3#0",
+                "str x1, [x20, #0]",
+                "addi x21, x21, #1",
+                "b 1#0",
+                "2#0:",
+                "li x0, #0",
+                "hlt",
+            ]
+        );
     }
 }
