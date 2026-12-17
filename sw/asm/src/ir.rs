@@ -100,6 +100,21 @@ pub enum StmtKind {
     /// `la rd, target`. One `adr` or a `movz` / `movk` pair, depending on
     /// the distance to the target; decided during layout.
     La { rd: Reg, target: Expr },
+    /// `.byte` (width 1), `.half` (2), `.word` (4), `.dword` (8). Each
+    /// value must fit the width as a signed or unsigned number; checked
+    /// during layout, since values may be label addresses.
+    Data { width: u8, values: Vec<Expr> },
+    /// `.ascii` / `.asciz` contents, terminators already added.
+    Bytes(Vec<u8>),
+    /// `.space size, fill`: `size` bytes of `fill` (0 if not given).
+    /// Both must be constant (spec: Constant expressions).
+    Space { size: Expr, fill: Expr },
+    /// `.align pow`: pad to a multiple of 2^pow, 0 ≤ pow ≤ 16. Padding
+    /// is `nop` in `.text` and zeros elsewhere.
+    Align { pow: Expr },
+    /// `.org addr`: continue at the absolute address `addr`, which must
+    /// not be below the current address (CONTRACTS S2).
+    Org { addr: Expr },
 }
 
 /// The whole resolved program.
@@ -108,6 +123,9 @@ pub struct Program {
     /// Statements per section, indexed by `SectionKind as usize`.
     pub sections: [Vec<Stmt>; 4],
     pub symbols: Vec<Symbol>,
+    /// The entry symbol (`-entry`, default `start`): a label in `.text`.
+    /// `None` only when resolving without an entry
+    pub entry: Option<SymId>,
 }
 
 impl Program {
