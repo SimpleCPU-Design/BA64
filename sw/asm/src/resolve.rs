@@ -69,14 +69,15 @@ fn describe_operand(op: &Operand) -> String {
     }
 }
 
-/// Resolves the loader's item list.
-pub fn resolve(items: &[Item]) -> (Program, Vec<Diagnostic>) {
+/// Resolves the loader's item list. `entry` is the entry symbol, which
+/// must be a label in `.text`, `None` skips that check.
+pub fn resolve(items: &[Item], entry: Option<&str>) -> (Program, Vec<Diagnostic>) {
     let mut r = Resolver::new(items);
     for (index, item) in items.iter().enumerate() {
         r.index = index;
         r.item(item);
     }
-    r.finish();
+    r.finish(entry);
     (r.program, r.diags)
 }
 
@@ -125,6 +126,8 @@ struct Resolver {
     local_at: HashMap<usize, SymId>,
     /// Live `.req` names, lowercased.
     reqs: HashMap<String, Req>,
+    /// Names given to `.globl`.
+    globals: Vec<(String, Span)>,
 }
 
 impl Resolver {
@@ -140,6 +143,7 @@ impl Resolver {
             locals: HashMap::new(),
             local_at: HashMap::new(),
             reqs: HashMap::new(),
+            globals: Vec::new(),
         };
         for (index, item) in items.iter().enumerate() {
             if let ItemKind::LocalLabel(n) = item.kind {
@@ -198,9 +202,134 @@ impl Resolver {
             ".equ" => self.equ(args, span),
             ".req" => self.req(args, span),
             ".unreq" => self.unreq(args, span),
-            // Other directives are resolved in a later step.
-            _ => {}
+            ".globl" => self.globl(args, span),
+            ".byte" | ".half" | ".word" | ".dword" | ".ascii" | ".asciz" | ".space" | ".align"
+            | ".org" => {
+                self.layout_directive(name, args, span);
+            }
+            ".include" => self.error(span, "'.include' must be handled by the loader."),
+            _ => self.error(span, format!("unknown directive '{name}'")),
         }
+    }
+
+    /// `.globl name, ...`: no effect without a linker, the names must be
+    /// defined and are exempt from the unused-label warning.
+    fn globl(&mut self, args: &[DirArg], span: Span) {
+        if args.is_empty() {
+            self.error(span, "'.globl' expects a name");
+        }
+        for arg in args {
+            match arg {
+                DirArg::Expr(ast::Expr {
+                    kind: ast::ExprKind::Name(name),
+                    span,
+                }) => self.globals.push((name.clone(), *span)),
+                DirArg::Expr(e) => {
+                    self.error(e.span, format!("expected a name, found {}", describe(e)));
+                }
+                DirArg::Str { span, .. } => self.error(*span, "expected a name, found a string"),
+            }
+        }
+    }
+
+    /// Expression arguments of a directive.
+    fn expr_args(&mut self, name: &str, args: &[DirArg]) -> Option<Vec<Expr>> {
+        let mut out = Vec::new();
+        let mut ok = true;
+        for arg in args {
+            match arg {
+                DirArg::Expr(e) => match self.expr(e) {
+                    Some(e) => out.push(e),
+                    None => ok = false,
+                },
+                DirArg::Str { span, .. } => {
+                    self.error(*span, format!("'{name}' does not accept strings"));
+                    ok = false;
+                }
+            }
+        }
+        ok.then_some(out)
+    }
+
+    /// Directives that place bytes or move the location (spec: Directive rules).
+    fn layout_directive(&mut self, name: &str, args: &[DirArg], span: Span) -> Option<()> {
+        let in_bss = self.section == SectionKind::Bss;
+        if in_bss && !matches!(name, ".space" | ".align") {
+            self.error(span, format!("'{name}' is not allowed in .bss"));
+            return None;
+        }
+        let kind = match name {
+            ".byte" | ".half" | ".word" | ".dword" => {
+                if args.is_empty() {
+                    self.error(span, format!("'{name}' expects at least one value"));
+                    return None;
+                }
+                let width = match name {
+                    ".byte" => 1,
+                    ".half" => 2,
+                    ".word" => 4,
+                    _ => 8,
+                };
+                let values = self.expr_args(name, args)?;
+                StmtKind::Data { width, values }
+            }
+            ".ascii" | ".asciz" => {
+                if args.is_empty() {
+                    self.error(span, format!("'{name}' expects at least one string"));
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                for arg in args {
+                    match arg {
+                        DirArg::Str { bytes: b, .. } => {
+                            bytes.extend_from_slice(b);
+                            if name == ".asciz" {
+                                bytes.push(0);
+                            }
+                        }
+                        DirArg::Expr(e) => {
+                            self.error(span, format!("'{name}' expects strings"));
+                            return None;
+                        }
+                    }
+                }
+                StmtKind::Bytes(bytes)
+            }
+            ".space" => {
+                if !(1..=2).contains(&args.len()) {
+                    self.error(span, "'.space' expects a size and an optional fill value");
+                    return None;
+                }
+                let mut values = self.expr_args(name, args)?.into_iter();
+                let size = values.next().unwrap();
+                let fill = match values.next() {
+                    Some(fill) => {
+                        if in_bss && fill.kind != ExprKind::Int(0) {
+                            self.error(fill.span, ".bss can only be filled with zeros");
+                            return None;
+                        }
+                        fill
+                    }
+                    None => Self::int(0, span),
+                };
+                StmtKind::Space { size, fill }
+            }
+            _ => {
+                // .align, .org
+                if args.len() != 1 {
+                    self.error(span, format!("'{name}' expects one argument"));
+                    return None;
+                }
+                let value = self.expr_args(name, args)?.pop().unwrap();
+                if name == ".align" {
+                    StmtKind::Align { pow: value }
+                } else {
+                    StmtKind::Org { addr: value }
+                }
+            }
+        };
+        self.push(kind, span);
+        Some(())
     }
 
     /// Defines a named symbol. Returns `None` (after reporting) if the
@@ -830,8 +959,9 @@ impl Resolver {
         }
     }
 
-    /// Checks that need the whole program.
-    fn finish(&mut self) {
+    /// Checks that need the whole program: undefined symbols, `.globl`
+    /// names, the entry symbol and unused labels.
+    fn finish(&mut self, entry: Option<&str>) {
         let undefined: Vec<(Span, String)> = self
             .program
             .symbols
@@ -841,6 +971,59 @@ impl Resolver {
             .collect();
         for (span, message) in undefined {
             self.error(span, message);
+        }
+
+        let defined = |r: &Self, name: &str| {
+            r.names
+                .get(name)
+                .copied()
+                .filter(|&id| r.program.symbols[id].kind != SymKind::Undefined)
+        };
+
+        for (name, span) in self.globals.clone() {
+            if defined(self, &name).is_none() {
+                self.error(span, format!("'.globl' symbol '{name}' is not defined"));
+            }
+        }
+
+        if let Some(name) = entry {
+            match defined(self, name) {
+                None => {
+                    let start = Span {
+                        file: 0,
+                        line: 1,
+                        col: 1,
+                    };
+                    self.error(start, format!("entry symbol '{name}' is not defined"));
+                }
+                Some(id) => {
+                    let sym = &self.program.symbols[id];
+                    if sym.kind == SymKind::Label(SectionKind::Text) {
+                        self.program.entry = Some(id);
+                    } else {
+                        let span = sym.span;
+                        self.error(
+                            span,
+                            format!("entry symbol '{name}' must be a label in .text"),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Unused named labels; local labels, `.equ` names, the entry
+        // symbol and `.globl` names are exempt.
+        let unused: Vec<(Span, String)> = self
+            .program
+            .symbols
+            .iter()
+            .filter(|s| matches!(s.kind, SymKind::Label(_)) && s.refs == 0)
+            .filter(|s| Some(s.name.as_str()) != entry)
+            .filter(|s| !self.globals.iter().any(|(g, _)| *g == s.name))
+            .map(|s| (s.span, format!("label '{}' is never used", s.name)))
+            .collect();
+        for (span, message) in unused {
+            self.diags.push(Diagnostic::warning(span, message));
         }
     }
 }
@@ -854,7 +1037,12 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     /// Loads and resolves in-memory files; panics on load errors.
-    fn run_files(files: &[(&str, &str)], main: &str) -> (Program, Vec<String>) {
+    /// Returns the program, the error messages and the warning messages.
+    fn run_entry(
+        files: &[(&str, &str)],
+        main: &str,
+        entry: Option<&str>,
+    ) -> (Program, Vec<String>, Vec<String>) {
         let fs: Map<PathBuf, String> = files
             .iter()
             .map(|(p, t)| (PathBuf::from(p), t.to_string()))
@@ -866,8 +1054,22 @@ mod tests {
         };
         let loaded = load(Path::new(main), &mut read).unwrap();
         assert!(loaded.diags.is_empty(), "load errors: {:?}", loaded.diags);
-        let (program, diags) = resolve(&loaded.items);
-        (program, diags.into_iter().map(|d| d.message).collect())
+        let (program, diags) = resolve(&loaded.items, entry);
+        let (errors, warnings): (Vec<_>, Vec<_>) = diags
+            .into_iter()
+            .partition(|d| d.severity == crate::diag::Severity::Error);
+        let messages = |v: Vec<Diagnostic>| v.into_iter().map(|d| d.message).collect();
+        (program, messages(errors), messages(warnings))
+    }
+
+    /// Errors only; warnings are checked with `warnings`.
+    fn run_files(files: &[(&str, &str)], main: &str) -> (Program, Vec<String>) {
+        let (program, errors, _) = run_entry(files, main, None);
+        (program, errors)
+    }
+
+    fn warnings(src: &str) -> Vec<String> {
+        run_entry(&[("main.s", src)], "main.s", None).2
     }
 
     fn run(src: &str) -> (Program, Vec<String>) {
@@ -1121,18 +1323,19 @@ mod tests {
     fn error_positions() {
         let (tokens, _) = crate::lexer::lex("\n.equ a, 1 + zz", 0);
         let (items, _) = crate::parser::parse(tokens);
-        let (_, diags) = resolve(&items);
+        let (_, diags) = resolve(&items, None);
         assert_eq!((diags[0].span.line, diags[0].span.col), (2, 13));
     }
 
     /// Statements of `.text` written back as assembly, e.g.
     /// `ldr x9, [x28, #16]`; values in prefix form, labels as `name:`.
     fn text(src: &str) -> Vec<String> {
+        section(src, SectionKind::Text)
+    }
+
+    fn section(src: &str, kind: SectionKind) -> Vec<String> {
         let p = ok(src);
-        p.section(SectionKind::Text)
-            .iter()
-            .map(|s| stmt(&p, s))
-            .collect()
+        p.section(kind).iter().map(|s| stmt(&p, s)).collect()
     }
 
     fn stmt(p: &Program, s: &Stmt) -> String {
@@ -1141,6 +1344,16 @@ mod tests {
             StmtKind::Label(id) => format!("{}:", p.symbols[*id].name),
             StmtKind::Li { rd, value } => format!("li {}, #{}", rd.name(), render(p, value)),
             StmtKind::La { rd, target } => format!("la {}, {}", rd.name(), render(p, target)),
+            StmtKind::Data { width, values } => {
+                let vals: Vec<String> = values.iter().map(|e| render(p, e)).collect();
+                format!(".data{} {}", width * 8, vals.join(", "))
+            }
+            StmtKind::Bytes(b) => format!(".bytes {:?}", String::from_utf8_lossy(b)),
+            StmtKind::Space { size, fill } => {
+                format!(".space {}, {}", render(p, size), render(p, fill))
+            }
+            StmtKind::Align { pow } => format!(".align {}", render(p, pow)),
+            StmtKind::Org { addr } => format!(".org {}", render(p, addr)),
             StmtKind::Insn {
                 insn,
                 rd,
@@ -1368,12 +1581,17 @@ mod tests {
     #[test]
     fn xzr_warnings() {
         let warn = |m: &str| format!("result of '{m}' is discarded: destination is xzr");
-        assert_eq!(errors("add xzr, x1, x2"), [warn("add")]);
-        assert_eq!(errors("mov xzr, x1"), [warn("mov")]);
-        assert_eq!(errors("li zero, #3"), [warn("li")]);
-        assert_eq!(errors("sub xzr, x1, #1"), [warn("sub")]);
+        assert_eq!(warnings("add xzr, x1, x2"), [warn("add")]);
+        assert_eq!(warnings("mov xzr, x1"), [warn("mov")]);
+        assert_eq!(warnings("li zero, #3"), [warn("li")]);
+        assert_eq!(warnings("sub xzr, x1, #1"), [warn("sub")]);
         // No warning: nop, its canonical form, loads, bl / blr, br, ret.
-        ok("nop\naddi xzr, xzr, #0\nldr xzr, [x1]\nbl xzr, f\nblr xzr, x1, #0\nbr x1\nret\nf:");
+        assert!(
+            warnings(
+                "nop\naddi xzr, xzr, #0\nldr xzr, [x1]\nbl xzr, f\nblr xzr, x1, #0\nbr x1\nret\nf:"
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1419,5 +1637,161 @@ message: .asciz "hello\n"
                 "hlt",
             ]
         );
+    }
+
+    #[test]
+    fn data_directives() {
+        assert_eq!(
+            section(
+                ".data\n.byte 1, -1, 'A'\n.half 2\n.word label\n.dword 0x10\nlabel:",
+                SectionKind::Data
+            ),
+            [
+                ".data8 1, (neg 1), 65",
+                ".data16 2",
+                ".data32 label",
+                ".data64 16",
+                "label:"
+            ]
+        );
+        assert_eq!(errors(".word"), ["'.word' expects at least one value"]);
+        assert_eq!(
+            errors(".word 1, \"s\""),
+            ["'.word' does not accept strings"]
+        );
+    }
+
+    #[test]
+    fn string_directives() {
+        assert_eq!(
+            section(
+                ".rodata\n.ascii \"ab\", \"c\"\n.asciz \"ab\", \"c\"",
+                SectionKind::Rodata
+            ),
+            [r#".bytes "abc""#, r#".bytes "ab\0c\0""#]
+        );
+        assert_eq!(errors(".ascii 5"), ["'.ascii' expects strings"]);
+        assert_eq!(errors(".asciz"), ["'.asciz' expects at least one string"]);
+    }
+
+    #[test]
+    fn space_align_org() {
+        assert_eq!(
+            text(".space 16\n.space 4, 0xFF\n.align 3\n.org 0x80000100"),
+            [
+                ".space 16, 0",
+                ".space 4, 255",
+                ".align 3",
+                ".org 2147483904"
+            ]
+        );
+        assert_eq!(
+            errors(".space"),
+            ["'.space' expects a size and an optional fill value"]
+        );
+        assert_eq!(errors(".align 1, 2"), ["'.align' expects one argument"]);
+        assert_eq!(errors(".org"), ["'.org' expects one argument"]);
+    }
+
+    #[test]
+    fn bss_contents() {
+        assert_eq!(
+            section(
+                ".bss\nbuf: .space 64\n.align 4\n.space 8, 0",
+                SectionKind::Bss
+            ),
+            ["buf:", ".space 64, 0", ".align 4", ".space 8, 0"]
+        );
+        assert_eq!(errors(".bss\n.word 1"), ["'.word' is not allowed in .bss"]);
+        assert_eq!(errors(".bss\n.org 0"), ["'.org' is not allowed in .bss"]);
+        assert_eq!(
+            errors(".bss\n.space 4, 1"),
+            [".bss can only be filled with zeros"]
+        );
+    }
+
+    #[test]
+    fn unknown_directive() {
+        assert_eq!(errors(".foo 1"), ["unknown directive '.foo'"]);
+        assert_eq!(errors(".global x"), ["unknown directive '.global'"]);
+    }
+
+    #[test]
+    fn globl() {
+        ok(".globl f\nf:");
+        ok(".globl f, g\nf:\ng:");
+        assert_eq!(errors(".globl g"), ["'.globl' symbol 'g' is not defined"]);
+        assert_eq!(errors(".globl"), ["'.globl' expects a name"]);
+        assert_eq!(errors(".globl 5"), ["expected a name, found a number"]);
+    }
+
+    fn entry_errors(src: &str) -> Vec<String> {
+        run_entry(&[("main.s", src)], "main.s", Some("_start")).1
+    }
+
+    #[test]
+    fn entry_symbol() {
+        let (p, errors, _) = run_entry(&[("main.s", "_start: nop")], "main.s", Some("_start"));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(p.symbols[p.entry.unwrap()].name, "_start");
+
+        assert_eq!(
+            entry_errors("main: nop"),
+            ["entry symbol '_start' is not defined"]
+        );
+        assert_eq!(
+            entry_errors(".data\n_start: .word 0"),
+            ["entry symbol '_start' must be a label in .text"]
+        );
+        assert_eq!(
+            entry_errors(".equ _start, 0x80000000"),
+            ["entry symbol '_start' must be a label in .text"]
+        );
+        // A different entry name.
+        let (_, errors, _) = run_entry(&[("main.s", "go: nop")], "main.s", Some("go"));
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn unused_label_warnings() {
+        assert_eq!(warnings("f:\ng:\nbl g"), ["label 'f' is never used"]);
+        // Exempt: local labels, .equ names, .globl names.
+        assert!(warnings("1:\n.equ k, 4\n.globl f\nf:").is_empty());
+        // The entry symbol.
+        let (_, _, warnings) = run_entry(&[("main.s", "_start: nop")], "main.s", Some("_start"));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn spec_example_program_with_data() {
+        let src = r#"
+.text
+.globl _start
+_start:
+    li   x20, #0x10000000
+    la   x21, message
+1:  ldrb x1, [x21, #0]
+    beqz x1, 2f
+3:  ldr  x2, [x20, #8]
+    andi x2, x2, #1
+    beqz x2, 3b
+    str  x1, [x20, #0]
+    addi x21, x21, #1
+    b    1b
+2:  li   x0, #0
+    hlt
+
+.data
+message: .asciz "hello\n"
+"#;
+        let (p, errors, warnings) = run_entry(&[("main.s", src)], "main.s", Some("_start"));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let data: Vec<String> = p
+            .section(SectionKind::Data)
+            .iter()
+            .map(|s| stmt(&p, s))
+            .collect();
+        assert_eq!(data, ["message:", r#".bytes "hello\n\0""#]);
     }
 }
