@@ -12,3 +12,8 @@ pub mod parser;
 pub mod resolve;
 pub mod section;
 pub mod token;
+pub mod eval;
+pub mod layout;
+
+#[cfg(test)]
+mod test_util;

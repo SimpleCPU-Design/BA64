@@ -1067,7 +1067,6 @@ mod tests {
         let (program, errors, _) = run_entry(files, main, None);
         (program, errors)
     }
-
     fn warnings(src: &str) -> Vec<String> {
         run_entry(&[("main.s", src)], "main.s", None).2
     }
