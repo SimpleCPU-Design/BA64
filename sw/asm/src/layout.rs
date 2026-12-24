@@ -14,7 +14,7 @@
 use crate::diag::{Diagnostic, Span};
 use crate::eval::{Ctx, EvalError, check_equs, eval};
 use crate::ir::{Expr, Program, StmtKind};
-use crate::section::{RAM_BASE, RAM_SIZE, RAM_END, SECTION_ALIGN, SectionKind};
+use crate::section::{RAM_BASE, RAM_END, RAM_SIZE, SECTION_ALIGN, SectionKind};
 
 /// One instruction of a `li` or `la` expansion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,7 +246,7 @@ impl<'a> Layouter<'a> {
                         if let Some(v) = self.constant(value, "the 'li' value") {
                             self.forms[k][i] = Form::Li(li_pieces(v));
                         }
-                    },
+                    }
                     StmtKind::La { .. } => self.forms[k][i] = Form::La(LaForm::Adr),
                     StmtKind::Space { size, fill } => {
                         let size_v = self.constant(size, "the '.space' size");
@@ -257,7 +257,7 @@ impl<'a> Layouter<'a> {
                             } else if v > RAM_SIZE {
                                 self.error(
                                     size.span,
-                                    format!("'.space' size {v} is larger than RAM ({RAM_SIZE})"),
+                                    format!("'.space' size {v} is larger than RAM (256 MiB)"),
                                 );
                             } else {
                                 self.args[k][i] = v;
@@ -276,7 +276,7 @@ impl<'a> Layouter<'a> {
                                 );
                             }
                         }
-                    },
+                    }
                     StmtKind::Align { pow } => {
                         if let Some(v) = self.constant(pow, "the '.align' argument") {
                             if v <= 16 {
@@ -288,7 +288,7 @@ impl<'a> Layouter<'a> {
                                 );
                             }
                         }
-                    },
+                    }
                     StmtKind::Org { addr } => {
                         if let Some(v) = self.constant(addr, "the '.org' address") {
                             if (RAM_BASE..RAM_END).contains(&v) {
@@ -303,13 +303,13 @@ impl<'a> Layouter<'a> {
                                 );
                             }
                         }
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    
+
     /// The size of statement `i` of section `k` when it starts at `pos`.
     fn size(&self, k: usize, i: usize, pos: u64) -> u64 {
         let arg = self.args[k][i];
@@ -349,7 +349,7 @@ impl<'a> Layouter<'a> {
                     self.labels[id] = pos;
                 }
                 self.addrs[k][i] = pos;
-                self.sizes[k][i] = pos;
+                self.sizes[k][i] = size;
                 pos = pos.saturating_add(size);
                 if pos > RAM_END && self.overflow.is_none() {
                     self.overflow = Some(self.p.sections[k][i].span);
@@ -407,13 +407,14 @@ impl<'a> Layouter<'a> {
                     unreachable!();
                 };
                 let have = match form {
-                    LaForm::Adr if adr_reaches(addr, target) => continue,
+                    LaForm::Adr if adr_reaches(addr, t) => continue,
                     LaForm::Adr => 0,
                     LaForm::Long(n) => n,
                 };
                 let need = wide(t).len().min(2) as u8;
                 if need > have {
                     self.forms[k][i] = Form::La(LaForm::Long(need));
+                    changed = true;
                 }
             }
         }
@@ -484,25 +485,25 @@ impl<'a> Layouter<'a> {
                     }
                     _ => {}
                 }
-                if let StmtKind::La { target, ..} = &stmt.kind {
+                if let StmtKind::La { target, .. } = &stmt.kind {
                     self.check_la(target, addr);
                 }
             }
-       }
+        }
     }
 
     fn check_la(&mut self, target: &Expr, addr: u64) {
         let ctx = Ctx {
             program: self.p,
             labels: Some(&self.labels),
-            dot: Some(addr)
+            dot: Some(addr),
         };
         match eval(ctx, target) {
             Ok(t) if t > u32::MAX as u64 => self.error(
                 target.span,
                 format!("'la' target {t:#x} is not a 32-bit address, use 'li' for constants"),
             ),
-            Ok(_) => {},
+            Ok(_) => {}
             Err(err) => self.diags.push(err.to_diag("the 'la' target")),
         }
     }
@@ -849,7 +850,7 @@ mod tests {
         );
         assert_eq!(
             errors("la x1, 0x100000000"),
-            ["'la' target 0x100000000 is not a 32-bit address; use 'li' for constants"]
+            ["'la' target 0x100000000 is not a 32-bit address, use 'li' for constants"]
         );
         assert_eq!(errors("la x1, 4 / (2 - 2)"), ["division by zero"]);
     }

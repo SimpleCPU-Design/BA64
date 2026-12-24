@@ -33,8 +33,8 @@ impl EvalError {
         let message = match self {
             EvalError::DivByZero { .. } => "division by zero".to_string(),
             EvalError::NotConstant { used, .. } => {
-                format!("{what} must be a constant expression, but it uses {used}");
-            },
+                format!("{what} must be a constant expression, but it uses {used}")
+            }
             EvalError::DotInEqu { .. } => DOT_IN_EQU.to_string(),
         };
         Diagnostic::error(self.span(), message)
@@ -43,6 +43,7 @@ impl EvalError {
 
 const DOT_IN_EQU: &str = "'.' cannot be used in an '.equ' value";
 
+#[derive(Debug, Clone, Copy)]
 pub struct Ctx<'a> {
     pub program: &'a Program,
     /// Label addresses, indexed by `SymId`.
@@ -61,7 +62,6 @@ impl<'a> Ctx<'a> {
         }
     }
 }
-
 
 /// Evaluates `e`. `.equ` names are evaluated where they are used; the
 /// caller must have run `check_equs`, so there are no cycles.
@@ -87,7 +87,7 @@ fn eval_in(ctx: Ctx, e: &Expr, in_equ: bool) -> Result<u64, EvalError> {
                 },
                 SymKind::Undefined => unreachable!("undefined symbol after resolve"),
             }
-        },
+        }
         ExprKind::Dot => {
             if in_equ {
                 return Err(EvalError::DotInEqu { span: e.span });
@@ -101,7 +101,7 @@ fn eval_in(ctx: Ctx, e: &Expr, in_equ: bool) -> Result<u64, EvalError> {
                     });
                 }
             }
-        },
+        }
         ExprKind::Neg(x) => eval_in(ctx, x, in_equ)?.wrapping_neg(),
         ExprKind::Binary { op, lhs, rhs } => {
             let a = eval_in(ctx, lhs, in_equ)?;
@@ -113,7 +113,7 @@ fn eval_in(ctx: Ctx, e: &Expr, in_equ: bool) -> Result<u64, EvalError> {
                         return Err(EvalError::DivByZero { span: e.span });
                     }
                     (a as i64).wrapping_div(b as i64) as u64
-                },
+                }
                 BinOp::Add => a.wrapping_add(b),
                 BinOp::Sub => a.wrapping_sub(b),
                 BinOp::Shl => {
@@ -122,7 +122,7 @@ fn eval_in(ctx: Ctx, e: &Expr, in_equ: bool) -> Result<u64, EvalError> {
                     } else {
                         a << b
                     }
-                },
+                }
                 BinOp::Shr => ((a as i64) >> b.min(63)) as u64,
                 BinOp::And => a & b,
                 BinOp::Xor => a ^ b,
@@ -197,8 +197,8 @@ fn visit(
                         p.symbols[r].span,
                         format!("'.equ' cycle: {}", names.join(" -> ")),
                     ));
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
     }

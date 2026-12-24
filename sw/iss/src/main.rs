@@ -1,3 +1,1 @@
-fn main() {
-    0
-}
+fn main() {}
